@@ -76,10 +76,11 @@ function isSafeImageUrl(url: string): boolean {
   const trimmed = url.trim();
   return (
     trimmed.startsWith('/src/assets/') ||
+    trimmed.startsWith('/assets/') ||
     trimmed.startsWith('https://') ||
     trimmed.startsWith('http://') ||
     trimmed.startsWith('svg://') ||
-    trimmed.startsWith('data:image/')
+    /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)
   );
 }
 
@@ -116,6 +117,7 @@ async function createApp() {
         facebook: Boolean(process.env.FACEBOOK_APP_ID),
         stripeConfigured: Boolean(process.env.STRIPE_SECRET_KEY),
         adminSetupRequired: !process.env.ADMIN_PASSCODE && !settings?.adminPasscodeHash,
+        envPasscodeActive: Boolean(process.env.ADMIN_PASSCODE),
       });
     } catch (error) {
       console.error('Providers check failed:', error);
@@ -789,8 +791,9 @@ async function createApp() {
 
   app.get('/api/admin/overview', requireAdmin, async (_req: AuthRequest, res: Response) => {
     try {
-      const [allOrders, allProducts, allCustomers] = await Promise.all([
+      const [allOrders, allItems, allProducts, allCustomers] = await Promise.all([
         db.select().from(orders).orderBy(desc(orders.createdAt)),
+        db.select().from(orderItems),
         db.select().from(products),
         db
           .select({
@@ -807,7 +810,24 @@ async function createApp() {
       ]);
 
       const nonCancelled = allOrders.filter((o) => o.status !== 'Cancelled');
+      const nonCancelledIds = new Set(nonCancelled.map((o) => o.id));
       const totalRevenueCents = nonCancelled.reduce((sum, o) => sum + o.totalCents, 0);
+      const avgOrderValueCents =
+        nonCancelled.length > 0 ? Math.round(totalRevenueCents / nonCancelled.length) : 0;
+
+      // Today's stats in Asia/Phnom_Penh
+      const dayFmt = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Phnom_Penh',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      });
+      const todayKey = dayFmt.format(new Date());
+      const todayOrdersList = nonCancelled.filter(
+        (o) => dayFmt.format(new Date(o.createdAt)) === todayKey
+      );
+      const todayRevenueCents = todayOrdersList.reduce((sum, o) => sum + o.totalCents, 0);
+
       const pendingOrders = allOrders.filter(
         (o) => !['Completed', 'Cancelled'].includes(o.status)
       ).length;
@@ -822,24 +842,92 @@ async function createApp() {
         statusCounts[o.status] = (statusCounts[o.status] ?? 0) + 1;
       }
 
-      // Category product count
+      // Payment & fulfillment breakdowns
+      const paymentCounts: Record<string, number> = {};
+      const fulfillmentCounts: Record<string, number> = { delivery: 0, pickup: 0 };
+      for (const o of nonCancelled) {
+        paymentCounts[o.paymentMethod] = (paymentCounts[o.paymentMethod] ?? 0) + 1;
+        if (o.fulfillmentType === 'delivery' || o.fulfillmentType === 'pickup') {
+          fulfillmentCounts[o.fulfillmentType] = (fulfillmentCounts[o.fulfillmentType] ?? 0) + 1;
+        }
+      }
+
+      // Category product count & product lookup
       const categoryCounts: Record<string, number> = {};
+      const categoryByProductId: Record<number, string> = {};
+      let availableProductsCount = 0;
+      let soldOutProductsCount = 0;
+      let featuredProductsCount = 0;
       for (const p of allProducts) {
         categoryCounts[p.categoryName] = (categoryCounts[p.categoryName] ?? 0) + 1;
+        categoryByProductId[p.id] = p.categoryName;
+        if (p.available) availableProductsCount += 1;
+        else soldOutProductsCount += 1;
+        if (p.featured) featuredProductsCount += 1;
       }
+
+      // Top products & revenue by category from non-cancelled order items
+      const productPerf: Record<
+        string,
+        { name: string; imageUrl: string; quantity: number; revenueCents: number }
+      > = {};
+      const revenueByCategory: Record<string, number> = {};
+      const itemsByOrderId: Record<number, typeof allItems> = {};
+
+      for (const it of allItems) {
+        if (!itemsByOrderId[it.orderId]) itemsByOrderId[it.orderId] = [];
+        itemsByOrderId[it.orderId].push(it);
+
+        if (!nonCancelledIds.has(it.orderId)) continue;
+        const pKey = String(it.productId ?? it.productName);
+        if (!productPerf[pKey]) {
+          productPerf[pKey] = {
+            name: it.productName,
+            imageUrl: it.productImage,
+            quantity: 0,
+            revenueCents: 0,
+          };
+        }
+        productPerf[pKey].quantity += it.quantity;
+        productPerf[pKey].revenueCents += it.lineTotalCents;
+
+        const catName =
+          (it.productId && categoryByProductId[it.productId]) || 'Other';
+        revenueByCategory[catName] = (revenueByCategory[catName] ?? 0) + it.lineTotalCents;
+      }
+
+      const topProducts = Object.values(productPerf)
+        .sort((a, b) => b.revenueCents - a.revenueCents)
+        .slice(0, 6);
+
+      const recentOrders = allOrders.slice(0, 6).map((o) => ({
+        ...o,
+        items: itemsByOrderId[o.id] ?? [],
+      }));
 
       res.json({
         stats: {
           totalOrders: allOrders.length,
           totalRevenueCents,
+          todayOrders: todayOrdersList.length,
+          todayRevenueCents,
+          avgOrderValueCents,
           totalCustomers: allCustomers.filter((c) => c.role === 'customer').length,
           totalUsers: allCustomers.length,
           totalProducts: allProducts.length,
+          availableProductsCount,
+          soldOutProductsCount,
+          featuredProductsCount,
           pendingOrders,
           completedOrders,
         },
         statusCounts,
+        paymentCounts,
+        fulfillmentCounts,
         categoryCounts,
+        revenueByCategory,
+        topProducts,
+        recentOrders,
       });
     } catch (error) {
       console.error('Admin overview failed:', error);
@@ -988,6 +1076,41 @@ async function createApp() {
     } catch (error) {
       console.error('Update product failed:', error);
       res.status(500).json({ error: 'Failed to update product.' });
+    }
+  });
+
+  app.post('/api/admin/products/:id/duplicate', requireAdmin, async (req: AuthRequest, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ error: 'Invalid product ID.' });
+      }
+      const [original] = await db.select().from(products).where(eq(products.id, id)).limit(1);
+      if (!original) {
+        return res.status(404).json({ error: 'Product not found.' });
+      }
+      const [copy] = await db
+        .insert(products)
+        .values({
+          name: `${original.name} (Copy)`.slice(0, 100),
+          categoryId: original.categoryId,
+          categoryName: original.categoryName,
+          subCategory: original.subCategory,
+          description: original.description,
+          priceCents: original.priceCents,
+          imageUrl: original.imageUrl,
+          available: false,
+          featured: false,
+          isSignatureDrink: original.isSignatureDrink,
+          badge: original.badge,
+          ratingTenths: original.ratingTenths,
+          customizationsJson: original.customizationsJson,
+        })
+        .returning();
+      res.status(201).json({ product: copy });
+    } catch (error) {
+      console.error('Duplicate product failed:', error);
+      res.status(500).json({ error: 'Failed to duplicate product.' });
     }
   });
 
@@ -1164,6 +1287,23 @@ async function createApp() {
     }
   });
 
+  app.delete('/api/admin/orders/:id', requireAdmin, async (req: AuthRequest, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ error: 'Invalid order ID.' });
+      }
+      const [deleted] = await db.delete(orders).where(eq(orders.id, id)).returning();
+      if (!deleted) {
+        return res.status(404).json({ error: 'Order not found.' });
+      }
+      res.json({ ok: true });
+    } catch (error) {
+      console.error('Delete order failed:', error);
+      res.status(500).json({ error: 'Failed to delete order.' });
+    }
+  });
+
   // Admin: Customers list with order summary
   app.get('/api/admin/customers', requireAdmin, async (_req: AuthRequest, res: Response) => {
     try {
@@ -1213,6 +1353,113 @@ async function createApp() {
     }
   });
 
+  app.get('/api/admin/customers/:id/orders', requireAdmin, async (req: AuthRequest, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ error: 'Invalid customer ID.' });
+      }
+      const userOrders = await db
+        .select()
+        .from(orders)
+        .where(eq(orders.userId, id))
+        .orderBy(desc(orders.createdAt));
+
+      if (userOrders.length === 0) {
+        return res.json({ orders: [] });
+      }
+      const orderIds = userOrders.map((o) => o.id);
+      const items = await db
+        .select()
+        .from(orderItems)
+        .where(inArray(orderItems.orderId, orderIds));
+
+      const grouped: Record<number, typeof items> = {};
+      for (const it of items) {
+        if (!grouped[it.orderId]) grouped[it.orderId] = [];
+        grouped[it.orderId].push(it);
+      }
+
+      res.json({
+        orders: userOrders.map((o) => ({
+          ...o,
+          items: grouped[o.id] ?? [],
+        })),
+      });
+    } catch (error) {
+      console.error('Customer orders fetch failed:', error);
+      res.status(500).json({ error: 'Failed to load customer orders.' });
+    }
+  });
+
+  app.patch('/api/admin/customers/:id/role', requireAdmin, async (req: AuthRequest, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      const { role } = req.body ?? {};
+      if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ error: 'Invalid user ID.' });
+      }
+      if (role !== 'customer' && role !== 'admin') {
+        return res.status(400).json({ error: 'Role must be customer or admin.' });
+      }
+      const [target] = await db.select().from(users).where(eq(users.id, id)).limit(1);
+      if (!target) {
+        return res.status(404).json({ error: 'User not found.' });
+      }
+      if (target.id === req.dbUser!.id && role !== 'admin') {
+        return res.status(400).json({ error: 'You cannot remove your own admin role.' });
+      }
+      if (isOwnerAdminEmail(target.email) && role !== 'admin') {
+        return res.status(400).json({ error: 'The store owner account must remain an admin.' });
+      }
+
+      const [updated] = await db
+        .update(users)
+        .set({ role })
+        .where(eq(users.id, id))
+        .returning({
+          id: users.id,
+          email: users.email,
+          fullName: users.fullName,
+          phone: users.phone,
+          role: users.role,
+          authProvider: users.authProvider,
+          createdAt: users.createdAt,
+        });
+
+      res.json({ customer: updated });
+    } catch (error) {
+      console.error('Update customer role failed:', error);
+      res.status(500).json({ error: 'Failed to update user role.' });
+    }
+  });
+
+  app.patch('/api/admin/security/passcode', requireAdmin, async (req: AuthRequest, res: Response) => {
+    try {
+      const { newPasscode } = req.body ?? {};
+      if (typeof newPasscode !== 'string' || newPasscode.trim().length < 6) {
+        return res.status(400).json({ error: 'New admin passcode must be at least 6 characters.' });
+      }
+      const [current] = await db.select().from(storeSettings).limit(1);
+      if (!current) {
+        return res.status(404).json({ error: 'Store settings not found.' });
+      }
+      const newHash = await hashPassword(newPasscode.trim());
+      await db
+        .update(storeSettings)
+        .set({ adminPasscodeHash: newHash, updatedAt: new Date() })
+        .where(eq(storeSettings.id, current.id));
+
+      res.json({
+        ok: true,
+        envOverrideActive: Boolean(process.env.ADMIN_PASSCODE),
+      });
+    } catch (error) {
+      console.error('Passcode update failed:', error);
+      res.status(500).json({ error: 'Failed to update admin passcode.' });
+    }
+  });
+
   // Admin: Store Settings update
   app.patch('/api/admin/settings', requireAdmin, async (req: AuthRequest, res: Response) => {
     try {
@@ -1257,7 +1504,22 @@ async function createApp() {
         updates.minOrderCents = Math.max(0, Math.round(Number(minOrderUsd) * 100));
       }
       if (Array.isArray(openingHoursJson) && openingHoursJson.length === 7) {
-        updates.openingHoursJson = openingHoursJson;
+        const timeRegex = /^([01]\d|2[0-3]):[0-5]\d$/;
+        const sanitizedHours = openingHoursJson
+          .map((row) => {
+            if (!row || typeof row !== 'object') return null;
+            const r = row as Record<string, unknown>;
+            const day = typeof r.day === 'string' ? r.day.trim().slice(0, 20) : '';
+            const open = typeof r.open === 'string' && timeRegex.test(r.open) ? r.open : '08:00';
+            const close =
+              typeof r.close === 'string' && timeRegex.test(r.close) ? r.close : '22:00';
+            const closed = Boolean(r.closed);
+            return day ? { day, open, close, closed } : null;
+          })
+          .filter(Boolean);
+        if (sanitizedHours.length === 7) {
+          updates.openingHoursJson = sanitizedHours;
+        }
       }
 
       const [updated] = await db

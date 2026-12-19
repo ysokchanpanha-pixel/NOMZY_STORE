@@ -18,6 +18,7 @@ interface AuthProvidersInfo {
   facebook: boolean;
   stripeConfigured: boolean;
   adminSetupRequired: boolean;
+  envPasscodeActive?: boolean;
 }
 
 interface StoreContextValue {

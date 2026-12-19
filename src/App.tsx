@@ -44,6 +44,8 @@ function ToastOverlay() {
 
 function AppShell() {
   const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
+  const { pathname } = useLocation();
+  const isAdminRoute = pathname.startsWith('/admin');
 
   useEffect(() => {
     const onQuotaExceeded = () => setMapsQuotaExceeded(true);
@@ -56,7 +58,7 @@ function AppShell() {
       <ScrollToTop />
 
       {/* Tier-2 Google Maps Demo Key Quota Warning Banner */}
-      {mapsQuotaExceeded && (
+      {mapsQuotaExceeded && !isAdminRoute && (
         <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
           <span>
             Google Maps Platform quota reached. If you are the app owner, visit{' '}
@@ -73,7 +75,7 @@ function AppShell() {
         </div>
       )}
 
-      <Navbar />
+      {!isAdminRoute && <Navbar />}
 
       <main className="flex-1">
         <Routes>
@@ -96,10 +98,10 @@ function AppShell() {
         </Routes>
       </main>
 
-      <Footer />
+      {!isAdminRoute && <Footer />}
 
-      <ProductModal />
-      <CartDrawer />
+      {!isAdminRoute && <ProductModal />}
+      {!isAdminRoute && <CartDrawer />}
       <AuthModal />
       <ToastOverlay />
     </div>
