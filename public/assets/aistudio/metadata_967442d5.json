@@ -1,0 +1,6 @@
+{
+  "name": "NOMZY — Good Food. Better Moments.",
+  "description": "Premium food and specialty iced beverage ordering platform featuring gourmet burgers, wood-fired sourdough pizza, artisan bakery, and signature iced drinks.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
